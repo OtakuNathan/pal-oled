@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from pal.foundation.diagnostics import exception_reason, diagnostic_reason, public_diagnostics
 
+from oled_panel_link import UnixEndpoint, WebSocketEndpoint, load_remote
+
 import asyncio
 import json
 import os
@@ -30,7 +32,13 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from pal.core.module_registry import MODULE_TIER_DETACHABLE, ModuleHandle
-from pal.core.turn_events import TURN_END, TURN_START, TurnEvent
+from pal.core.turn_events import (
+    TURN_END,
+    TURN_START,
+    TURN_TOOL_CALL_AFTER,
+    TURN_TOOL_CALL_BEFORE,
+    TurnEvent,
+)
 from pal.execution.tool_facade import ToolGuidance
 from pal.shared import (
     INTROSPECTION_NAMESPACE,
@@ -47,6 +55,17 @@ if TYPE_CHECKING:
 
 ACTIVITY_WORKING = "WORKING"
 ACTIVITY_IDLE = "IDLE"
+
+
+def _tool_label(event: TurnEvent) -> str:
+    """Short label for the tool currently in flight, for the board's top line."""
+    name = str(event.get("tool_name") or "").strip()
+    component = str(event.get("component") or "").strip()
+    # ``call_tool`` wraps every indirect capability, so its ``component`` holds
+    # the real name (e.g. ``run_shell``); direct tools report it in ``tool_name``.
+    if name == "call_tool" and component:
+        return component
+    return name or component
 
 # Nathan's timezone. The host runs Europe/London while his day runs on
 # Asia/Shanghai -- which is also what every proactive schedule declares.
@@ -105,7 +124,9 @@ def _next_due_label(manager: Any) -> str:
     return f"{stamp} {proactive_id.split('-')[-1]}"[:16]
 
 
-def compose_status(context: Any, *, activity: str) -> dict[str, str]:
+def compose_status(
+    context: Any, *, activity: str, tool: str = "", rounds: str = ""
+) -> dict[str, str]:
     """Build the board's status fields from the runtime ports.
 
     Every lookup is optional and guarded: a broken port degrades one field
@@ -114,10 +135,13 @@ def compose_status(context: Any, *, activity: str) -> dict[str, str]:
     ports = getattr(context, "port_registry", None) or {}
     fields: dict[str, str] = {
         "activity": activity,
+        "tool": tool,
+        "rounds": rounds,
         "model": "",
         "think": "",
         "ctx": "",
         "cache": "",
+        "cache_precise": "",
         "requests": "",
         "next": "",
     }
@@ -172,10 +196,18 @@ def compose_status(context: Any, *, activity: str) -> dict[str, str]:
                 )
             elif context_window > 0:
                 fields["ctx"] = f"-/{_short_tokens(context_window)}"
-            ratio = float(
-                usage.get("token_cache_ratio") or usage.get("cache_hit_rate") or 0.0
-            )
-            fields["cache"] = f"{ratio:.0%}"
+            # The /status "By endpoint" figure: cache reads over every reported
+            # input token on the active endpoint since process start. An endpoint
+            # with no reported input yet has no ratio -- not 0%.
+            endpoint_input = max(0, int(active_row.get("input_tokens") or 0))
+            ratio = active_row.get("cache_hit_rate")
+            if (
+                endpoint_input > 0
+                and isinstance(ratio, (int, float))
+                and 0 <= ratio <= 1
+            ):
+                fields["cache"] = f"{ratio:.0%}"
+                fields["cache_precise"] = f"{ratio:.2%}"
             fields["requests"] = str(int(usage.get("successful_request_count") or 0))
 
     manager = ports.get("proactive:proactive_manager")
@@ -190,25 +222,21 @@ def compose_status(context: Any, *, activity: str) -> dict[str, str]:
 # --------------------------------------------------------------------------- #
 
 
+def _as_endpoint(target: Any) -> UnixEndpoint | WebSocketEndpoint:
+    """Accept either a configured endpoint or a bare socket path."""
+    if isinstance(target, (UnixEndpoint, WebSocketEndpoint)):
+        return target
+    return UnixEndpoint(Path(target))
+
+
 def _send_payload(
-    socket_path: Path, payload: dict[str, Any], *, timeout: float = 2.0
+    target: Any, payload: dict[str, Any], *, timeout: float = 2.0
 ) -> str:
-    if not socket_path.exists():
-        return f"ERR: sidecar not running ({socket_path})"
-    try:
-        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        conn.settimeout(timeout)
-        conn.connect(str(socket_path))
-        conn.sendall(json.dumps(payload).encode())
-        response = conn.recv(8192).decode("utf-8", "replace").strip()
-        conn.close()
-        return response
-    except Exception as exc:  # surfaced verbatim to the caller
-        return "ERR: " + exception_reason(exc)
+    return _as_endpoint(target).request(payload, timeout=timeout)
 
 
-def _read_snapshot(socket_path: Path, *, timeout: float = 1.5) -> dict[str, Any]:
-    raw = _send_payload(socket_path, {"kind": "snapshot"}, timeout=timeout)
+def _read_snapshot(target: Any, *, timeout: float = 1.5) -> dict[str, Any]:
+    raw = _send_payload(target, {"kind": "snapshot"}, timeout=timeout)
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -216,10 +244,8 @@ def _read_snapshot(socket_path: Path, *, timeout: float = 1.5) -> dict[str, Any]
     return payload if isinstance(payload, dict) else {"raw": raw}
 
 
-def _sidecar_is_alive(socket_path: Path) -> bool:
-    if not socket_path.exists():
-        return False
-    return _send_payload(socket_path, {"kind": "snapshot"}, timeout=1.0).startswith("{")
+def _sidecar_is_alive(target: Any) -> bool:
+    return _as_endpoint(target).alive()
 
 
 @dataclass
@@ -239,7 +265,22 @@ class OledStatusSidecarManager:
     def sidecar_socket(self) -> Path:
         return self.sidecar_dir / "oled.sock"
 
+    @property
+    def remote(self) -> WebSocketEndpoint | None:
+        """The LAN panel configured in remote.json, if any."""
+        return load_remote(self.sidecar_dir)
+
+    @property
+    def endpoint(self) -> UnixEndpoint | WebSocketEndpoint:
+        return self.remote or UnixEndpoint(self.sidecar_socket)
+
     def ensure_running(self) -> str:
+        remote = self.remote
+        if remote is not None:
+            # The panel lives on another machine; never spawn a local one.
+            if remote.alive():
+                return "remote_running"
+            return f"ERR: remote sidecar unreachable ({remote.url})"
         if _sidecar_is_alive(self.sidecar_socket):
             return "already_running"
         self._stop_orphaned()
@@ -267,6 +308,9 @@ class OledStatusSidecarManager:
         return "ERR: sidecar did not start within timeout"
 
     def stop_sync(self) -> None:
+        if self.remote is not None:
+            # A peer's panel is not ours to stop.
+            return
         if _sidecar_is_alive(self.sidecar_socket):
             _send_payload(self.sidecar_socket, {"kind": "quit"}, timeout=1.0)
         process = self.process
@@ -305,26 +349,75 @@ class OledStatusSidecarManager:
 class OledTurnSubscriber:
     """Forwards a status snapshot whenever Pal's activity changes."""
 
-    def __init__(self, socket_path: Path, context: Any) -> None:
-        self._socket_path = socket_path
+    def __init__(self, endpoint: Any, context: Any) -> None:
+        self._endpoint = endpoint
         self._context = context
         self.activity = ACTIVITY_IDLE
+        self.tool = ""
+        self.rounds = 0
+        self._last_tool = ""
+        self._last_turn_rounds: int | None = None
+        self._turn_request_baseline: int | None = None
         self.last_response = ""
         self.last_push_at = 0.0
 
     def __call__(self, topic: str, event: TurnEvent) -> None:
         if topic == TURN_START:
             self.activity = ACTIVITY_WORKING
+            self.tool = ""
+            # A "round" is one LLM round-trip. Core emits no per-round event, so
+            # we baseline the lifetime request counter here and diff it per push.
+            self._turn_request_baseline = self._llm_request_count()
         elif topic == TURN_END:
+            if self._turn_request_baseline is not None:
+                self._last_turn_rounds = self._completed_rounds(self._turn_request_baseline)
             self.activity = ACTIVITY_IDLE
+            self.tool = ""
+            self._turn_request_baseline = None
+        elif topic == TURN_TOOL_CALL_BEFORE:
+            # Refines the board from once-per-turn to once-per-tool-call. Core
+            # emits this per call, not per round: a pure reasoning round still
+            # just shows WORKING.
+            self.activity = ACTIVITY_WORKING
+            self.tool = _tool_label(event)
+            if self.tool:
+                self._last_tool = self.tool
+        elif topic == TURN_TOOL_CALL_AFTER:
+            self.tool = ""
         else:
             return
         self.push()
 
+    def _llm_request_count(self) -> int:
+        llm = (getattr(self._context, "port_registry", None) or {}).get("llm:llm")
+        if llm is None:
+            return 0
+        try:
+            usage = llm.usage_snapshot()
+        except Exception:
+            return 0
+        return int(usage.get("successful_request_count") or 0) if isinstance(usage, dict) else 0
+
+    def _completed_rounds(self, baseline: int) -> int:
+        return max(0, self._llm_request_count() - baseline)
+
     def push(self) -> str:
-        fields = compose_status(self._context, activity=self.activity)
+        rounds = ""
+        if self._turn_request_baseline is not None:
+            self.rounds = self._completed_rounds(self._turn_request_baseline)
+            rounds = str(self.rounds)
+        else:
+            self.rounds = 0
+        fields = compose_status(
+            self._context, activity=self.activity, tool=self.tool, rounds=rounds
+        )
+        # Keep the live fields empty on IDLE; the desktop mirror also shows history.
+        fields["last_tool"] = self._last_tool
+        fields["last_turn_rounds"] = (
+            "" if self._last_turn_rounds is None else str(self._last_turn_rounds)
+        )
         response = _send_payload(
-            self._socket_path, {"kind": "status", "status": fields}
+            self._endpoint, {"kind": "status", "status": fields}
         )
         self.last_response = response
         self.last_push_at = time.time()
@@ -359,6 +452,8 @@ class OledStatusProvider:
             return
         self.turn_event_bus.subscribe(TURN_START, self.subscriber)
         self.turn_event_bus.subscribe(TURN_END, self.subscriber)
+        self.turn_event_bus.subscribe(TURN_TOOL_CALL_BEFORE, self.subscriber)
+        self.turn_event_bus.subscribe(TURN_TOOL_CALL_AFTER, self.subscriber)
         self.turn_events_subscribed = True
 
     def unsubscribe_turn_events(self) -> None:
@@ -367,6 +462,8 @@ class OledStatusProvider:
             return
         self.turn_event_bus.unsubscribe(TURN_START, self.subscriber)
         self.turn_event_bus.unsubscribe(TURN_END, self.subscriber)
+        self.turn_event_bus.unsubscribe(TURN_TOOL_CALL_BEFORE, self.subscriber)
+        self.turn_event_bus.unsubscribe(TURN_TOOL_CALL_AFTER, self.subscriber)
         self.turn_events_subscribed = False
 
     def push_status(self) -> str:
@@ -390,7 +487,7 @@ class OledStatusProvider:
         ),
     )
     def status(self, call: IntrospectionCall) -> IntrospectionResult:
-        socket_path = self.sidecar_manager.sidecar_socket if self.sidecar_manager else None
+        socket_path = self.sidecar_manager.endpoint if self.sidecar_manager else None
         if socket_path is None:
             return IntrospectionResult(
                 status=RuntimeStatus.ERROR,
@@ -400,6 +497,8 @@ class OledStatusProvider:
         payload = _read_snapshot(socket_path)
         payload["sidecar_running"] = _sidecar_is_alive(socket_path)
         payload["activity"] = self.subscriber.activity if self.subscriber else ""
+        payload["tool"] = self.subscriber.tool if self.subscriber else ""
+        payload["rounds"] = self.subscriber.rounds if self.subscriber else ""
         payload["turn_events_subscribed"] = self.turn_events_subscribed
         return IntrospectionResult(
             status=RuntimeStatus.OK,
@@ -412,7 +511,7 @@ class OledStatusProvider:
 
 def register_with_core(context: MainContext, *, plugin_dir: Path) -> ModuleHandle:
     sidecar_manager = OledStatusSidecarManager(plugin_dir=plugin_dir)
-    subscriber = OledTurnSubscriber(sidecar_manager.sidecar_socket, context)
+    subscriber = OledTurnSubscriber(sidecar_manager.endpoint, context)
     provider = OledStatusProvider(
         subscriber=subscriber,
         sidecar_manager=sidecar_manager,

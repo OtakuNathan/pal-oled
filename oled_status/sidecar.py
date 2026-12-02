@@ -31,12 +31,16 @@ import sys
 import threading
 import time
 from datetime import datetime
+from math import ceil
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont
+
+from mirror import StatusMirror
+from oled_panel_link import parse_listen, serve_websocket
 
 WIDTH, HEIGHT = 128, 64
 I2C_BUS = 1
@@ -70,6 +74,14 @@ def _flag(flag: str, default: str = "") -> str:
 
 SIDECAR_DIR = Path(_flag("--sidecar-dir", str(Path.home() / ".pal" / "data" / "oled_status")))
 SOCKET_PATH = SIDECAR_DIR / "oled.sock"
+# Browser mirror of the panel bitmap. 0 disables it; the physical board never
+# depends on it, so a busy port can only cost the remote window.
+MIRROR_PORT = int(_flag("--mirror-port", "8768"))
+# LAN peer transport. Empty --ws-listen keeps the sidecar local-only; the Unix
+# socket stays open either way, so a same-host panel is unaffected.
+WS_LISTEN = _flag("--ws-listen", "").strip()
+WS_TOKEN = _flag("--ws-token", "").strip()
+PAYLOAD_LOCK = threading.Lock()
 PID_PATH = SIDECAR_DIR / "oled.pid"
 LOG_PATH = SIDECAR_DIR / "oled.log"
 
@@ -210,10 +222,13 @@ def parse_status(text: str, *, think_level: str = "", next_due: str = "") -> dic
     body = str(text or "")
     out: dict[str, Any] = {
         "activity": "",
+        "tool": "",
+        "rounds": "",
         "model": "",
         "think": str(think_level or "").strip(),
         "ctx": "",
         "cache": "",
+        "cache_precise": "",
         "requests": "",
         "next": str(next_due or "").strip(),
     }
@@ -239,7 +254,9 @@ def parse_status(text: str, *, think_level: str = "", next_due: str = "") -> dic
 
     match = _RE_CACHE.search(body)
     if match:
-        out["cache"] = f"{float(match.group(1)):.0f}%"
+        rate = float(match.group(1))
+        out["cache"] = f"{rate:.0f}%"
+        out["cache_precise"] = f"{rate:.2f}%"
 
     match = _RE_REQUESTS.search(body)
     if match:
@@ -305,32 +322,65 @@ class Board:
         width = draw.textlength(text, font=font)
         return max(0, int((WIDTH - width) / 2))
 
-    def render_status(self, status: dict[str, Any], now: datetime) -> Image.Image:
+    def _draw_fit(self, draw: ImageDraw.ImageDraw, text: str, y: int, *, right: int = WIDTH - 2) -> None:
+        while text and draw.textlength(text, font=self.small) > right - 2:
+            text = text[:-1]
+        draw.text((2, y), text, font=self.small, fill=1)
+
+    def _draw_context(self, draw: ImageDraw.ImageDraw, text: str, y: int) -> None:
+        draw.text((2, y), "ctx", font=self.small, fill=1)
+        bar_x = 2 + ceil(draw.textlength("ctx", font=self.small)) + 3
+        budget = WIDTH - 2 - bar_x - 3 - 16
+        _, _, percent = text.rpartition(" ")
+        match = re.fullmatch(r"(\d+)%", percent)
+        fraction = min(1.0, int(match[1]) / 100) if match else 0.0
+        if draw.textlength(text, font=self.small) > budget:
+            # Keep the percentage, but drop token-count decimals on the small screen.
+            text = re.sub(r"\d+\.\d+(?=[kM])", lambda m: f"{float(m[0]):.0f}", text)
+        if draw.textlength(text, font=self.small) > budget:
+            text = percent if match else "-"
+        text_x = WIDTH - 2 - ceil(draw.textlength(text, font=self.small))
+        draw.text((text_x, y), text, font=self.small, fill=1)
+
+        bar_right = text_x - 4
+        bar_y = y + 4
+        draw.rectangle((bar_x, bar_y, bar_right, bar_y + 5), outline=1)
+        fill = round((bar_right - bar_x - 1) * fraction)
+        if fill:
+            draw.rectangle((bar_x + 1, bar_y + 1, bar_x + fill, bar_y + 4), fill=1)
+
+    def render_status(self, status: dict[str, Any], now: datetime, weather: dict[str, Any]) -> Image.Image:
         img = self._blank()
         draw = ImageDraw.Draw(img)
+        line = self._line_h_small
 
-        activity = str(status.get("activity") or "IDLE")[:11]
-        clock = now.strftime("%H:%M")
-        head = f"\u25cf {activity}"
-        draw.text((2, 2), head, font=self.small, fill=1)
-        clock_x = WIDTH - 2 - int(draw.textlength(clock, font=self.small))
-        draw.text((clock_x, 2), clock, font=self.small, fill=1)
-
+        activity = str(status.get("activity") or "IDLE")
+        self._draw_fit(draw, f"\u25cf {activity}", 2)
         model = str(status.get("model") or "-")
         think = str(status.get("think") or "").strip()
-        model_line = f"{model} {think}".strip() if think else model
+        self._draw_fit(draw, f"{model} {think}".strip(), 2 + line)
+        self._draw_context(draw, str(status.get("ctx") or "-").strip(), 2 + 2 * line)
+        cache = status.get("cache_precise") or status.get("cache") or "-"
+        requests = status.get("requests") or "-"
+        metrics = f"cache {cache} req {requests}"
+        if draw.textlength(metrics, font=self.small) > WIDTH - 4:
+            metrics = f"c {cache} req {requests}"
+        self._draw_fit(draw, metrics, 2 + 3 * line)
 
-        rows = [
-            model_line[:LINE_CHARS],
-            f"ctx   {status.get('ctx') or '-'}",
-            f"cache {status.get('cache') or '-'}  req {status.get('requests') or '-'}",
-            f"next  {status.get('next') or '-'}"[:LINE_CHARS],
-        ]
-
-        y = 2 + self._line_h_small
-        for row in rows:
-            draw.text((2, y), row, font=self.small, fill=1)
-            y += self._line_h_small
+        footer_y = 2 + 4 * line
+        if activity in ("WORKING", "IN TURN"):
+            tool = str(status.get("tool") or "").strip() or "thinking"
+            rounds = str(status.get("rounds") or "-").strip() or "-"
+            badge = f"R{rounds}"
+            badge_x = WIDTH - 2 - ceil(draw.textlength(badge, font=self.small))
+            self._draw_fit(draw, tool, footer_y, right=badge_x - 4)
+            draw.text((badge_x, footer_y), badge, font=self.small, fill=1)
+        else:
+            temp, low, high = (str(weather.get(key) or "").strip() for key in ("temp", "low", "high"))
+            weather_row = f"{temp}{DEGREE}" if temp else ""
+            if low and high:
+                weather_row = f"{weather_row}  {low}-{high}{DEGREE}".strip()
+            self._draw_fit(draw, weather_row or now.strftime("%H:%M:%S"), footer_y)
         return img
 
     def render_clock(self, now: datetime, weather: dict[str, Any]) -> Image.Image:
@@ -408,12 +458,16 @@ class OledStatusSidecar:
     # ---- state -------------------------------------------------------
     def apply_fields(self, fields: dict[str, Any]) -> None:
         """Merge a structured snapshot from the plugin (the primary path)."""
-        for key in ("activity", "model", "think", "ctx", "cache", "requests", "next"):
+        for key in (
+            "activity", "tool", "rounds", "last_tool", "last_turn_rounds",
+            "model", "think", "ctx", "cache", "cache_precise", "requests", "next",
+        ):
             if key in fields:
                 self._status[key] = str(fields.get(key) or "")
         self._log(
             "status updated: "
             f"activity={self._status.get('activity')!r} "
+            f"tool={self._status.get('tool')!r} "
             f"model={self._status.get('model')!r} "
             f"ctx={self._status.get('ctx')!r} "
             f"cache={self._status.get('cache')!r}"
@@ -465,7 +519,15 @@ class OledStatusSidecar:
         now = datetime.now(_clock_zone())
         if self._screen == "clock":
             return self._board.render_clock(now, self._weather)
-        return self._board.render_status(self._status, now)
+        return self._board.render_status(self._status, now, self._weather)
+
+    def status_image(self) -> Image.Image:
+        """The status board only, whatever screen the panel happens to rotate to.
+
+        A remote viewer that already has a clock should not spend its space on
+        the panel's clock screen, so the mirror asks for this one explicitly.
+        """
+        return self._board.render_status(self._status, datetime.now(_clock_zone()), self._weather)
 
     def _advance_screen(self) -> None:
         held = time.monotonic() - self._screen_since
@@ -497,6 +559,31 @@ class OledStatusSidecar:
         server.setblocking(False)
         self._server = server
         self._log(f"socket listening: {SOCKET_PATH}")
+
+    def _start_ws_listener(self) -> None:
+        """Serve the same payload handler to a LAN peer when configured."""
+        target = parse_listen(WS_LISTEN)
+        if target is None:
+            return
+        host, port = target
+        if not WS_TOKEN:
+            # An unauthenticated panel port would let any LAN host repaint the
+            # board. Refuse instead of silently serving it open.
+            self._log("ws listener refused: --ws-token is required")
+            return
+        try:
+            self._ws_server = serve_websocket(
+                self._handle_payload_threadsafe, host=host, port=port, token=WS_TOKEN
+            )
+            self._log(f"ws listening: ws://{host}:{port}/")
+        except Exception as exc:
+            self._ws_server = None
+            self._log(f"ws listener unavailable: {type(exc).__name__}: {exc}")
+
+    def _handle_payload_threadsafe(self, raw: str) -> str:
+        # The render loop and the LAN peer both mutate the same status fields.
+        with PAYLOAD_LOCK:
+            return self._handle_payload(raw)
 
     def _handle_payload(self, raw: str) -> str:
         text = str(raw or "").strip()
@@ -547,7 +634,7 @@ class OledStatusSidecar:
             try:
                 conn.settimeout(0.4)
                 data = conn.recv(65536).decode("utf-8", "replace")
-                response = self._handle_payload(data)
+                response = self._handle_payload_threadsafe(data)
                 conn.sendall(response.encode())
             except socket.timeout:
                 pass
@@ -567,8 +654,25 @@ class OledStatusSidecar:
         if not self._dry_run:
             SIDECAR_DIR.mkdir(parents=True, exist_ok=True)
             PID_PATH.write_text(str(os.getpid()))
-            self._panel = SSD1306()
+            # A host without the panel still renders and mirrors: the board is a
+            # consumer of the bitmap, not a prerequisite for producing one.
+            try:
+                self._panel = SSD1306()
+            except Exception as exc:
+                self._panel = None
+                self._log(f"panel unavailable: {type(exc).__name__}: {exc}")
             self._open_socket()
+            self._start_ws_listener()
+            # Read-only view of the same bitmap. A failure here is logged and the
+            # panel keeps rendering: the mirror is a convenience, not a dependency.
+            try:
+                self._mirror = StatusMirror(self, port=MIRROR_PORT)
+                self._mirror.start()
+                if MIRROR_PORT:
+                    self._log(f"mirror listening: http://0.0.0.0:{MIRROR_PORT}/")
+            except Exception as exc:
+                self._mirror = None
+                self._log(f"mirror unavailable: {type(exc).__name__}: {exc}")
         fetcher = threading.Thread(target=self._weather_loop, daemon=True)
         fetcher.start()
 
@@ -584,6 +688,9 @@ class OledStatusSidecar:
             # needs a repaint when something actually changed.
             time.sleep(0.2 if self._screen == "clock" else 0.5)
 
+        if getattr(self, "_mirror", None) is not None:
+            self._mirror.stop()
+            self._mirror = None
         if self._server is not None:
             try:
                 self._server.close()
@@ -636,7 +743,8 @@ def main() -> int:
         out = Path(png_dir)
         out.mkdir(parents=True, exist_ok=True)
         for name, image in (
-            ("status", board.render_status(sample, now)),
+            ("status", board.render_status({**sample, "tool": "run_shell", "rounds": "3"}, now, weather)),
+            ("status_idle", board.render_status({**sample, "activity": "IDLE"}, now, weather)),
             ("clock", board.render_clock(now, weather)),
         ):
             path = out / f"{name}.png"

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pal.plugins.contracts import PluginBuildContext
+from pathlib import Path
 
 # NOTE: this module must NOT be called ``introspection``. Module names are cached
 # process-wide by Python, and the oled_emotion plugin already ships a top-level
@@ -10,10 +10,11 @@ from pal.plugins.contracts import PluginBuildContext
 from status_provider import register_with_core
 
 
-def build_plugin(context: PluginBuildContext):
+def build_plugin(context):
+    # Pal >= new plugin host calls build_plugin(context=PluginBuildContext)
+    # unconditionally; the old (*, plugin_dir: Path) signature fails with
+    # TypeError before start() ever runs.
     plugin_dir = context.plugin_dir
-    if plugin_dir is None:
-        raise ValueError("plugin_dir is required")
 
     class OledStatusCommunityBundle:
         plugin_id = "oled_status"
