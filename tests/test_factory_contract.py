@@ -79,3 +79,43 @@ def test_board_shows_only_the_active_endpoints_lifetime_cache_ratio(monkeypatch)
         status = compose_status(context, activity="idle")
         assert status["cache"] == expected
         assert status["cache_precise"] == precise
+
+
+def test_board_resyncs_usage_and_inflight_native_calls(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "oled_status"))
+    module = importlib.import_module("status_provider")
+    sent = []
+    monkeypatch.setattr(module, "_send_payload", lambda _ep, p: sent.append(p["status"]) or "ok")
+    observer = module.OledTurnSubscriber(object(), SimpleNamespace())
+    model = {
+        "model_id": "offline", "effort": "high", "context_window": 4096,
+        "latest_input_tokens": 100, "latest_output_tokens": 28,
+        "latest_usage_reported": True, "latest_provider_response_count": 1,
+        "input_tokens": 100, "cache_hit_rate": .75, "successful_request_count": 2,
+    }
+    observer(module.RUNTIME_SNAPSHOT, {"model": model, "turns": []})
+    assert sent[-1]["ctx"] == "128/4.1k 3%"
+    assert sent[-1]["cache"] == "75%"
+    assert sent[-1]["requests"] == "2"
+
+    observer(module.TURN_START, {"turn_id": "a", "round": 0})
+    direct = {"turn_id": "a", "round": 2, "call_id": "1", "tool_name": "read_file"}
+    indirect = dict(direct, call_id="2", tool_name="call_tool", component="list_targets")
+    observer(module.TURN_TOOL_CALL_BEFORE, direct)
+    observer(module.TURN_TOOL_CALL_BEFORE, indirect)
+    assert sent[-1]["tool"] == "list_targets"
+    observer(module.TURN_TOOL_CALL_AFTER, indirect)
+    assert sent[-1]["tool"] == "read_file"
+    observer(module.TURN_TOOL_CALL_FAILED, direct)
+    assert sent[-1]["tool"] == ""
+    assert sent[-1]["activity"] == "WORKING"
+
+    replacement = {"turn_id": "b", "round": 3, "tool": {"call_id": "3", "tool_name": "man_tool"}}
+    observer(module.RUNTIME_SNAPSHOT, {"model": model, "turns": [replacement]})
+    assert sent[-1]["tool"] == "man_tool"
+    assert sent[-1]["rounds"] == "3"
+    observer(module.TURN_TOOL_CALL_AFTER, direct)
+    observer(module.TURN_END, {"turn_id": "b", "round": 4})
+    assert sent[-1]["activity"] == "IDLE"
+    assert sent[-1]["last_turn_rounds"] == "4"
+    assert sent[-1]["tool"] == sent[-1]["rounds"] == ""

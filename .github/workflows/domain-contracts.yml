@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: OtakuNathan/Pal
-          ref: 68b4f963032cd244171f8cad3974f5c1aa8daca9
+          ref: 112ae8d73eece4c07f4f9e7651a2979b4cc14c3a
           path: .pal-host
       - uses: actions/setup-python@v5
         with:
@@ -23,4 +23,4 @@ jobs:
       - run: python -m pip install -e './.pal-host[test]'
       - run: python -m pytest -q tests
         env:
-          PYTHONPATH: ${{ github.workspace }}/.pal-host/src
+          PYTHONPATH: ${{ github.workspace }}/.pal-host/python

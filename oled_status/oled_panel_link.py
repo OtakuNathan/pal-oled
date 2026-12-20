@@ -26,6 +26,12 @@ REMOTE_CONFIG = "remote.json"
 CONNECT_TIMEOUT = 3.0
 REQUEST_TIMEOUT = 2.0
 
+try:
+    from pal.foundation.diagnostics import exception_reason as _exception_reason
+except ImportError:  # standalone sidecar on a panel host without Pal runtime
+    def _exception_reason(exc: BaseException) -> str:
+        return f"{type(exc).__name__}: {exc}"
+
 
 @dataclass(frozen=True)
 class UnixEndpoint:
@@ -46,9 +52,7 @@ class UnixEndpoint:
             conn.sendall(json.dumps(payload).encode())
             return conn.recv(8192).decode("utf-8", "replace").strip()
         except Exception as exc:  # surfaced verbatim to the caller
-            from status_provider import exception_reason
-
-            return "ERR: " + exception_reason(exc)
+            return "ERR: " + _exception_reason(exc)
         finally:
             if conn is not None:
                 try:
@@ -84,9 +88,7 @@ class WebSocketEndpoint:
                 connection.send(json.dumps(payload))
                 return str(connection.recv(timeout=timeout)).strip()
         except Exception as exc:
-            from status_provider import exception_reason
-
-            return "ERR: " + exception_reason(exc)
+            return "ERR: " + _exception_reason(exc)
 
     def alive(self, *, timeout: float = 1.0) -> bool:
         return self.request({"kind": "snapshot"}, timeout=timeout).startswith("{")

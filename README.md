@@ -17,6 +17,12 @@ Pal 的 OLED 状态板。128×64 的 SSD1306，走 I2C。
 
 ## oled_status/ —— 继任者（在用）
 
+用 `pal package build oled_status --output <目录>` 构建安装包。Portal 宿主在
+`config/native_tool_providers.json` 的 `providers` 里配置
+`"oled_status": {"entry": "portal_host.py"}`。该进程订阅快照、模型、回合和工具事件，
+并提供 `oled_status_status` 间接只读查询。`sidecar.py` 仍是物理设备驱动入口。
+更新已授权的插件用 `manage_plugin(name="oled_status", operation="reload")`。
+
 Pal 的状态板。**Pal 全程不碰它** —— 没有工具调用、不占回合、不花一个 token。
 它就是台机器，自己转。
 
@@ -72,7 +78,7 @@ Pal 进程（palhost）                        Pi：oled-panel.service
 ```
 
 走哪条路由 `oled_panel_link.load_remote()` 决定：sidecar 数据目录
-（`~/.pal/data/oled_status/`）下有 `remote.json`（`{"url": "ws://…", "token": "…"}`）
+（Portal 宿主为 `<runtime-root>/sidecars/oled_status/data/oled_status/`，旧版为 `~/.pal/data/oled_status/`）下有 `remote.json`（`{"url": "ws://…", "token": "…"}`）
 就连局域网面板，Pal 不再自己拉起 sidecar，`ensure_running()` 只探活；没有这个文件
 就拉本机进程、走 `oled.sock`。Pi 那一侧是手装的 systemd user unit：
 

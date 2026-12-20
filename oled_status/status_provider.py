@@ -1,15 +1,7 @@
-"""Pal plugin: drive the OLED as a passive status board.
+"""Passive status projection from the observer's turn events and snapshots.
 
-Pal the mind never touches this panel. This plugin -- a machine -- reads the same
-runtime ports core uses to build /status and forwards a small structured
-snapshot to the sidecar on turn start/end. The sidecar owns its own clock and
-weather refresh. No tool call, no turn, and no token is spent on the board.
-
-Why ports instead of a channel: a new channel endpoint would need a persisted
-endpoint record, and nothing but the interactive setup wizard writes those
-(``pal provider install`` only unpacks wheels). Hand-editing the runtime
-database is off the table, so the plugin reads the ports directly instead --
-structured data, no text parsing.
+The panel needs no resident database or live LLM port. Older hosts that
+offer status ports still use them when no native facts have been received.
 """
 
 from __future__ import annotations
@@ -32,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from pal.core.module_registry import MODULE_TIER_DETACHABLE, ModuleHandle
+from pal.core.core_events import MODEL_CHANGED, RUNTIME_SNAPSHOT, TURN_TOOL_CALL_FAILED
 from pal.core.turn_events import (
     TURN_END,
     TURN_START,
@@ -124,8 +117,39 @@ def _next_due_label(manager: Any) -> str:
     return f"{stamp} {proactive_id.split('-')[-1]}"[:16]
 
 
+def _usage(fields: dict, active_row: dict, context_window: int, requests: int | None):
+    latest_input = max(0, int(active_row.get("latest_input_tokens") or 0))
+    latest_output = max(0, int(active_row.get("latest_output_tokens") or 0))
+    reported = bool(active_row.get("latest_usage_reported"))
+    responses = max(
+        0, int(active_row.get("latest_provider_response_count") or 0)
+    )
+    if context_window > 0 and reported and responses == 1:
+        used = latest_input + latest_output
+        fields["ctx"] = (
+            f"{_short_tokens(used)}/{_short_tokens(context_window)} "
+            f"{used / context_window:.0%}"
+        )
+    elif context_window > 0:
+        fields["ctx"] = f"-/{_short_tokens(context_window)}"
+    # The /status "By endpoint" figure: cache reads over every reported
+    # input token on the active endpoint since process start. An endpoint
+    # with no reported input yet has no ratio -- not 0%.
+    endpoint_input = max(0, int(active_row.get("input_tokens") or 0))
+    ratio = active_row.get("cache_hit_rate")
+    if (
+        ("input_tokens" not in active_row or endpoint_input > 0)
+        and isinstance(ratio, (int, float))
+        and 0 <= ratio <= 1
+    ):
+        fields["cache"] = f"{ratio:.0%}"
+        fields["cache_precise"] = f"{ratio:.2%}"
+    if requests is not None:
+        fields["requests"] = str(int(requests))
+
+
 def compose_status(
-    context: Any, *, activity: str, tool: str = "", rounds: str = ""
+    context: Any, *, activity: str, tool: str = "", rounds: str = "", model: dict | None = None
 ) -> dict[str, str]:
     """Build the board's status fields from the runtime ports.
 
@@ -147,7 +171,11 @@ def compose_status(
     }
 
     llm = ports.get("llm:llm")
-    if llm is not None:
+    if model is not None:
+        fields["model"] = str(model.get("model_id") or "")
+        fields["think"] = str(model.get("effort") or "")
+        _usage(fields, model, int(model.get("context_window") or 0), model.get("successful_request_count"))
+    elif llm is not None:
         endpoint_id = ""
         try:
             think_status = llm.thinking_status()
@@ -182,33 +210,7 @@ def compose_status(
                 (row for row in rows if str(row.get("endpoint_id") or "") == endpoint_id),
                 {},
             )
-            latest_input = max(0, int(active_row.get("latest_input_tokens") or 0))
-            latest_output = max(0, int(active_row.get("latest_output_tokens") or 0))
-            reported = bool(active_row.get("latest_usage_reported"))
-            responses = max(
-                0, int(active_row.get("latest_provider_response_count") or 0)
-            )
-            if context_window > 0 and reported and responses == 1:
-                used = latest_input + latest_output
-                fields["ctx"] = (
-                    f"{_short_tokens(used)}/{_short_tokens(context_window)} "
-                    f"{used / context_window:.0%}"
-                )
-            elif context_window > 0:
-                fields["ctx"] = f"-/{_short_tokens(context_window)}"
-            # The /status "By endpoint" figure: cache reads over every reported
-            # input token on the active endpoint since process start. An endpoint
-            # with no reported input yet has no ratio -- not 0%.
-            endpoint_input = max(0, int(active_row.get("input_tokens") or 0))
-            ratio = active_row.get("cache_hit_rate")
-            if (
-                endpoint_input > 0
-                and isinstance(ratio, (int, float))
-                and 0 <= ratio <= 1
-            ):
-                fields["cache"] = f"{ratio:.0%}"
-                fields["cache_precise"] = f"{ratio:.2%}"
-            fields["requests"] = str(int(usage.get("successful_request_count") or 0))
+            _usage(fields, active_row, context_window, usage.get("successful_request_count"))
 
     manager = ports.get("proactive:proactive_manager")
     if manager is not None:
@@ -252,6 +254,7 @@ def _sidecar_is_alive(target: Any) -> bool:
 class OledStatusSidecarManager:
     plugin_dir: Path
     process: subprocess.Popen | None = None
+    state_root: Path | None = None
 
     @property
     def sidecar_script(self) -> Path:
@@ -259,7 +262,7 @@ class OledStatusSidecarManager:
 
     @property
     def sidecar_dir(self) -> Path:
-        return self.plugin_dir.parent.parent.parent / "data" / "oled_status"
+        return (self.state_root or self.plugin_dir.parent.parent.parent) / "data" / "oled_status"
 
     @property
     def sidecar_socket(self) -> Path:
@@ -358,10 +361,46 @@ class OledTurnSubscriber:
         self._last_tool = ""
         self._last_turn_rounds: int | None = None
         self._turn_request_baseline: int | None = None
+        self._model: dict | None = None
+        self._active: dict[str, tuple[int, dict[str, str]]] = {}
         self.last_response = ""
         self.last_push_at = 0.0
 
     def __call__(self, topic: str, event: TurnEvent) -> None:
+        if isinstance(event.get("model"), dict):
+            self._model = event["model"]
+        if topic == RUNTIME_SNAPSHOT:
+            self._active.clear()
+            for row in event.get("turns", ()):
+                tool = row.get("tool") or {}
+                calls = {tool["call_id"]: _tool_label(tool)} if tool.get("call_id") else {}
+                self._active[row["turn_id"]] = (row.get("round", 0), calls)
+        elif topic == MODEL_CHANGED:
+            pass
+        elif event.get("turn_id") and type(event.get("round")) is int:
+            turn = event["turn_id"]
+            if topic == TURN_END:
+                self._last_turn_rounds = event["round"]
+                self._active.pop(turn, None)
+            else:
+                current_round, calls = self._active.get(turn, (0, {}))
+                if topic == TURN_TOOL_CALL_BEFORE:
+                    self._last_tool = calls[event["call_id"]] = _tool_label(event)
+                elif topic in (TURN_TOOL_CALL_AFTER, TURN_TOOL_CALL_FAILED):
+                    # A terminal receipt cannot revive a turn cleared by a snapshot.
+                    if turn not in self._active:
+                        return
+                    calls.pop(event.get("call_id"), None)
+                self._active[turn] = (max(current_round, event["round"]), calls)
+        else:
+            self._legacy_event(topic, event)
+            return
+        self.activity = ACTIVITY_WORKING if self._active else ACTIVITY_IDLE
+        self.rounds, calls = next(reversed(self._active.values()), (0, {}))
+        self.tool = next(reversed(calls.values()), "")
+        self.push()
+
+    def _legacy_event(self, topic: str, event: TurnEvent) -> None:
         if topic == TURN_START:
             self.activity = ACTIVITY_WORKING
             self.tool = ""
@@ -403,13 +442,15 @@ class OledTurnSubscriber:
 
     def push(self) -> str:
         rounds = ""
-        if self._turn_request_baseline is not None:
+        if self._active:
+            rounds = str(self.rounds)
+        elif self._turn_request_baseline is not None:
             self.rounds = self._completed_rounds(self._turn_request_baseline)
             rounds = str(self.rounds)
         else:
             self.rounds = 0
         fields = compose_status(
-            self._context, activity=self.activity, tool=self.tool, rounds=rounds
+            self._context, activity=self.activity, tool=self.tool, rounds=rounds, model=self._model
         )
         # Keep the live fields empty on IDLE; the desktop mirror also shows history.
         fields["last_tool"] = self._last_tool
@@ -450,6 +491,8 @@ class OledStatusProvider:
     def subscribe_turn_events(self) -> None:
         if self.turn_event_bus is None or self.subscriber is None:
             return
+        for topic in (RUNTIME_SNAPSHOT, MODEL_CHANGED, TURN_TOOL_CALL_FAILED):
+            self.turn_event_bus.subscribe(topic, self.subscriber)
         self.turn_event_bus.subscribe(TURN_START, self.subscriber)
         self.turn_event_bus.subscribe(TURN_END, self.subscriber)
         self.turn_event_bus.subscribe(TURN_TOOL_CALL_BEFORE, self.subscriber)
@@ -460,6 +503,8 @@ class OledStatusProvider:
         if self.turn_event_bus is None or self.subscriber is None:
             self.turn_events_subscribed = False
             return
+        for topic in (RUNTIME_SNAPSHOT, MODEL_CHANGED, TURN_TOOL_CALL_FAILED):
+            self.turn_event_bus.unsubscribe(topic, self.subscriber)
         self.turn_event_bus.unsubscribe(TURN_START, self.subscriber)
         self.turn_event_bus.unsubscribe(TURN_END, self.subscriber)
         self.turn_event_bus.unsubscribe(TURN_TOOL_CALL_BEFORE, self.subscriber)
@@ -483,7 +528,6 @@ class OledStatusProvider:
             purpose="Inspect the passive OLED status board's sidecar health, current screen and displayed runtime fields.",
             use_when="live OLED board health, current screen, or displayed fields are needed",
             do_not_use_when="the request is to change what the board shows",
-            failure_next_steps="check the sidecar stderr log under the runtime data dir",
         ),
     )
     def status(self, call: IntrospectionCall) -> IntrospectionResult:
@@ -492,7 +536,7 @@ class OledStatusProvider:
             return IntrospectionResult(
                 status=RuntimeStatus.ERROR,
                 text="no sidecar manager",
-                llm_text="OLED status sidecar not configured.",
+                llm_text="OLED status sidecar not configured. Inspect the display attachment and its private sidecar stderr log.",
             )
         payload = _read_snapshot(socket_path)
         payload["sidecar_running"] = _sidecar_is_alive(socket_path)
@@ -510,7 +554,7 @@ class OledStatusProvider:
 
 
 def register_with_core(context: MainContext, *, plugin_dir: Path) -> ModuleHandle:
-    sidecar_manager = OledStatusSidecarManager(plugin_dir=plugin_dir)
+    sidecar_manager = OledStatusSidecarManager(plugin_dir=plugin_dir, state_root=getattr(context, "runtime_root", None))
     subscriber = OledTurnSubscriber(sidecar_manager.endpoint, context)
     provider = OledStatusProvider(
         subscriber=subscriber,

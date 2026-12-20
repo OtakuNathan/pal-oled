@@ -6,4 +6,4 @@ lifecycle_protocol = "raii.v1"
 module_id = "oled_status"
 requires_plugins = []
 requires_ports = []
-subscribed_events = ["turn.start", "turn.end"]
+subscribed_events = ["runtime.snapshot", "model.changed", "turn.start", "turn.tool_call_before", "turn.tool_call_after", "turn.tool_call_failed", "turn.end"]

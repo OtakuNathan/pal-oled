@@ -1,0 +1,5 @@
+kind = "plugin"
+id = "oled_status"
+version = "0.1.0"
+python = "host"
+host_files = ["plugin.toml", "portal_host.py", "sidecar.json", "oled_status_runtime.py", "status_provider.py", "oled_panel_link.py", "mirror.py", "sidecar.py"]
